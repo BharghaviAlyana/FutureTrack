@@ -1,0 +1,14 @@
+{
+  "name": "future-track-functions",
+  "version": "1.0.0",
+  "engines": {
+    "node": "18"
+  },
+  "dependencies": {
+    "firebase-admin": "^11.10.0",
+    "express": "^4.18.2",
+    "cors": "^2.8.5",
+    "body-parser": "^1.20.2",
+    "node-fetch": "^3.3.2"
+  }
+}
