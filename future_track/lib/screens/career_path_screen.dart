@@ -1,7 +1,4 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'package:firebase_auth/firebase_auth.dart';
 import '../services/database_service.dart';
 import 'roadmap_screen.dart';
@@ -10,7 +7,7 @@ class CareerPathScreen extends StatefulWidget {
   final String resumeLink;
   final Function(Map<String, dynamic> careerDetails, Map<String, dynamic> userProfile)? onCareerSelected;
 
-  CareerPathScreen({Key? key, required this.resumeLink, this.onCareerSelected}) : super(key: key);
+  const CareerPathScreen({Key? key, required this.resumeLink, this.onCareerSelected}) : super(key: key);
 
   @override
   State<CareerPathScreen> createState() => _CareerPathScreenState();
@@ -62,12 +59,12 @@ class _CareerPathScreenState extends State<CareerPathScreen> {
       // Check for existing career suggestions first
       await _checkExistingCareerSuggestions(user.uid);
       
-      // Only generate new suggestions if none exist
-      if (!hasExistingSuggestions && suggestedCareers.isEmpty) {
-        debugPrint("🚀 No existing suggestions found, generating new ones...");
+      // Always regenerate suggestions from latest profile unless user already finalized.
+      if (finalSelectedCareer == null) {
+        debugPrint("🚀 Generating profile-matched career suggestions...");
         await _getSuggestedCareerPaths(user.uid);
       } else {
-        debugPrint("♻️ Using existing career suggestions, skipping AI generation");
+        debugPrint("♻️ Final career already selected, reusing stored suggestions");
       }
       
     } catch (e) {
@@ -129,40 +126,38 @@ class _CareerPathScreenState extends State<CareerPathScreen> {
       final suggestionsRef = DatabaseService.instance.careerSuggestions(userId);
       final suggestionsSnapshot = await suggestionsRef.get();
       
+      // Add debug logs to verify data retrieval and UI update
       if (suggestionsSnapshot.exists) {
-        // User has suggestions but hasn't made final selection
-        debugPrint("✅ Found existing career suggestions");
+        debugPrint("✅ Found existing career suggestions in Firebase");
         final suggestionsValue = suggestionsSnapshot.value;
         Map<String, dynamic> suggestionsData;
-        
-        // Handle different types of data from Firebase
+
         if (suggestionsValue is Map) {
           suggestionsData = Map<String, dynamic>.from(suggestionsValue);
+          debugPrint("📋 Suggestions data: ${suggestionsData}");
+
+          if (suggestionsData['suggestedCareers'] is List) {
+            suggestedCareers = List<Map<String, dynamic>>.from(
+              (suggestionsData['suggestedCareers'] as List).map((item) =>
+                item is Map ? Map<String, dynamic>.from(item) : <String, dynamic>{}
+              )
+            );
+            debugPrint("✅ Parsed ${suggestedCareers.length} career suggestions");
+          } else {
+            debugPrint("⚠️ No valid career suggestions found in Firebase");
+            suggestedCareers = [];
+          }
         } else {
           debugPrint("⚠️ Unexpected suggestions data type: ${suggestionsValue.runtimeType}");
-          return;
-        }
-        
-        // Safely parse suggested careers
-        if (suggestionsData['suggestedCareers'] is List) {
-          suggestedCareers = List<Map<String, dynamic>>.from(
-            (suggestionsData['suggestedCareers'] as List).map((item) => 
-              item is Map ? Map<String, dynamic>.from(item) : <String, dynamic>{}
-            )
-          );
-        } else {
           suggestedCareers = [];
         }
-        
-        hasExistingSuggestions = true;
-        
+
+        hasExistingSuggestions = suggestedCareers.isNotEmpty;
         setState(() {
           isLoading = false;
         });
-        
-        debugPrint("✅ Loaded ${suggestedCareers.length} existing career suggestions");
       } else {
-        debugPrint("ℹ️ No existing career suggestions found, will generate new ones");
+        debugPrint("ℹ️ No existing career suggestions found in Firebase");
       }
       
     } catch (e) {
@@ -173,41 +168,18 @@ class _CareerPathScreenState extends State<CareerPathScreen> {
 
   Future<void> _getSuggestedCareerPaths(String userId) async {
     try {
-      debugPrint("🤖 Getting personalized career suggestions...");
-      
-      // Use platform-aware URL
-      final baseUrl = kIsWeb ? "http://127.0.0.1:5001" : "http://10.0.2.2:5001";
-      final url = "$baseUrl/suggest-careers";
-      
-      debugPrint("🔗 Connecting to AI server at: $url");
-      
-      final response = await http.post(
-        Uri.parse(url),
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode({
-          "userProfile": userProfile,
-        }),
-      ).timeout(Duration(seconds: 10)); // Reduced timeout to 10 seconds
+      debugPrint("🧠 Matching careers from profile...");
 
-      debugPrint("📡 AI server response status: ${response.statusCode}");
-      
-      if (response.statusCode != 200) {
-        debugPrint("❌ AI server error: ${response.statusCode} - ${response.body}");
-        throw Exception("AI server returned status ${response.statusCode}");
+      if (userProfile == null || userProfile!.isEmpty) {
+        debugPrint("⚠️ User profile is empty. Cannot generate career suggestions.");
+        setState(() {
+          errorMessage = "User profile is incomplete. Please update your profile.";
+          isLoading = false;
+        });
+        return;
       }
 
-      final decoded = jsonDecode(response.body);
-      
-      if (decoded["result"] == null) {
-        throw Exception("AI server returned null result");
-      }
-      
-      final aiResult = jsonDecode(decoded["result"]);
-      final careers = List<Map<String, dynamic>>.from(aiResult["careers"] ?? []);
-
-      if (careers.isEmpty) {
-        throw Exception("AI server returned empty career suggestions");
-      }
+      final careers = _generateMatchedCareerSuggestions(userProfile!);
 
       // Save suggested careers to Firebase for persistence
       final suggestionsRef = DatabaseService.instance.careerSuggestions(userId);
@@ -215,6 +187,7 @@ class _CareerPathScreenState extends State<CareerPathScreen> {
         'suggestedCareers': careers,
         'generatedAt': DateTime.now().toIso8601String(),
         'userProfile': userProfile,
+        'generatedBy': 'profile_matcher_v1',
       });
 
       setState(() {
@@ -222,152 +195,185 @@ class _CareerPathScreenState extends State<CareerPathScreen> {
         isLoading = false;
       });
 
-      debugPrint("✅ Generated and saved ${suggestedCareers.length} personalized career suggestions");
+      debugPrint("✅ Generated and saved ${suggestedCareers.length} matched career suggestions");
       
     } catch (e) {
       debugPrint("❌ Error getting career suggestions: $e");
-      
-      // Check if it's a connectivity issue
-      String errorMessage = "Failed to generate career suggestions.";
-      if (e.toString().contains("Failed to connect") || 
-          e.toString().contains("Connection refused") ||
-          e.toString().contains("TimeoutException")) {
-        errorMessage = "AI server is not available. Please make sure the backend server is running on port 5001.";
-      } else if (e.toString().contains("FormatException")) {
-        errorMessage = "AI server returned invalid response format.";
-      }
-      
-      // As a fallback, create basic career suggestions based on user profile
-      debugPrint("🔄 Creating fallback career suggestions...");
-      await _createFallbackCareerSuggestions(userId);
+      setState(() {
+        suggestedCareers = [];
+        isLoading = false;
+        errorMessage = "Unable to generate career suggestions right now.";
+      });
     }
   }
 
-  Future<void> _createFallbackCareerSuggestions(String userId) async {
-    try {
-      // Get user's education field for relevant suggestions
-      final education = userProfile?['education']?['college']?['branchOrStudy']?.toString() ?? '';
-      final skills = List<String>.from(userProfile?['skills'] ?? []);
-      
-      List<Map<String, dynamic>> fallbackCareers = [];
-      
-      // Create relevant suggestions based on education field
-      if (education.toLowerCase().contains('computer') || 
-          education.toLowerCase().contains('it') ||
-          education.toLowerCase().contains('software')) {
-        fallbackCareers = [
-          {
-            "title": "Software Developer",
-            "description": "Build applications and systems using programming languages. Perfect match for your $education background.",
-            "match": 90,
-            "growth": "High Growth",
-            "averageSalary": "\$70,000 - \$120,000",
-            "reasons": [
-              "Strong alignment with $education education",
-              "High demand in current job market",
-              "Excellent growth opportunities"
-            ]
-          },
-          {
-            "title": "Full Stack Developer",
-            "description": "Work on both frontend and backend development. Great fit for your technical education background.",
-            "match": 85,
-            "growth": "High Growth",
-            "averageSalary": "\$75,000 - \$130,000",
-            "reasons": [
-              "Matches your educational background",
-              "Versatile role with good prospects"
-            ]
-          },
-          {
-            "title": "Data Analyst",
-            "description": "Analyze and interpret data to help businesses make informed decisions.",
-            "match": 80,
-            "growth": "High Growth",
-            "averageSalary": "\$60,000 - \$100,000",
-            "reasons": [
-              "Growing field with strong demand",
-              "Good fit for analytical skills"
-            ]
-          }
-        ];
-      } else if (education.toLowerCase().contains('business') ||
-                 education.toLowerCase().contains('management')) {
-        fallbackCareers = [
-          {
-            "title": "Business Analyst",
-            "description": "Bridge the gap between business needs and technical solutions.",
-            "match": 85,
-            "growth": "Moderate Growth",
-            "averageSalary": "\$65,000 - \$110,000",
-            "reasons": [
-              "Perfect match for business education",
-              "Strong analytical component"
-            ]
-          },
-          {
-            "title": "Project Manager",
-            "description": "Lead and coordinate projects across different teams and departments.",
-            "match": 80,
-            "growth": "Moderate Growth",
-            "averageSalary": "\$70,000 - \$120,000",
-            "reasons": [
-              "Leverages business management skills",
-              "Leadership opportunities"
-            ]
-          }
-        ];
-      } else {
-        // Generic suggestions for any field
-        fallbackCareers = [
-          {
-            "title": "Technology Consultant",
-            "description": "Help businesses implement and optimize technology solutions.",
-            "match": 75,
-            "growth": "High Growth",
-            "averageSalary": "\$80,000 - \$140,000",
-            "reasons": [
-              "Combines technical and business skills",
-              "Fast-growing field"
-            ]
-          },
-          {
-            "title": "Digital Marketing Specialist",
-            "description": "Create and manage online marketing campaigns for businesses.",
-            "match": 70,
-            "growth": "High Growth",
-            "averageSalary": "\$50,000 - \$85,000",
-            "reasons": [
-              "Growing digital economy",
-              "Creative and analytical work"
-            ]
-          }
-        ];
-      }
+  List<Map<String, dynamic>> _generateMatchedCareerSuggestions(
+      Map<String, dynamic> profile) {
+    final education = (profile['education']?['college']?['branchOrStudy'] ?? '')
+        .toString()
+        .toLowerCase();
+    final skills = (profile['skills'] as List?)
+            ?.map((e) => e.toString().toLowerCase())
+            .toList() ??
+        [];
+    final interests = (profile['interests'] as List?)
+            ?.map((e) => e.toString().toLowerCase())
+            .toList() ??
+        [];
+    final profileText = '$education ${skills.join(" ")} ${interests.join(" ")}';
 
-      // Save fallback suggestions to Firebase
-      final suggestionsRef = DatabaseService.instance.careerSuggestions(userId);
-      await suggestionsRef.set({
-        'suggestedCareers': fallbackCareers,
-        'generatedAt': DateTime.now().toIso8601String(),
-        'userProfile': userProfile,
-        'fallback': true,
-      });
+    final catalog = _careerCatalog();
+    final scored = <Map<String, dynamic>>[];
 
-      setState(() {
-        suggestedCareers = fallbackCareers;
-        isLoading = false;
-      });
+    for (final career in catalog) {
+      final keywords = (career['keywords'] as List<String>);
+      final matched = keywords.where((k) => profileText.contains(k)).toList();
 
-      debugPrint("✅ Created ${fallbackCareers.length} fallback career suggestions");
-      
-    } catch (e) {
-      debugPrint("❌ Error creating fallback suggestions: $e");
-      setState(() {
-        errorMessage = "Unable to generate career suggestions. Please try again.";
-        isLoading = false;
+      if (matched.isEmpty) continue; // show only matched careers
+
+      final base = 55;
+      final bonus = (matched.length * 8).clamp(0, 35);
+      final match = (base + bonus).clamp(55, 95);
+
+      scored.add({
+        'title': career['title'],
+        'description': career['description'],
+        'growth': career['growth'],
+        'averageSalary': career['averageSalary'],
+        'match': match,
+        'reasons': [
+          'Matched skills/interests: ${matched.take(3).join(", ")}',
+        ],
       });
     }
+
+    scored.sort((a, b) => (b['match'] as int).compareTo(a['match'] as int));
+    return scored.take(7).toList(); // personalized subset; differs by user
+  }
+
+  List<Map<String, dynamic>> _careerCatalog() {
+    return [
+      {
+        'title': 'Full Stack Developer',
+        'description':
+            'Combines front-end and back-end development skills to build complete web applications.',
+        'growth': 'High Growth',
+        'averageSalary': '\$75,000 - \$130,000',
+        'keywords': ['full stack', 'react', 'node', 'express', 'api', 'javascript', 'web']
+      },
+      {
+        'title': 'Data Scientist',
+        'description':
+            'Focuses on analyzing and interpreting complex data to provide actionable insights.',
+        'growth': 'High Growth',
+        'averageSalary': '\$90,000 - \$160,000',
+        'keywords': ['data', 'python', 'statistics', 'pandas', 'analytics', 'sql']
+      },
+      {
+        'title': 'Cybersecurity Specialist',
+        'description':
+            'Protects systems, networks, and data from cyber threats and vulnerabilities.',
+        'growth': 'High Growth',
+        'averageSalary': '\$85,000 - \$150,000',
+        'keywords': ['security', 'cyber', 'network', 'ethical hacking', 'siem', 'soc']
+      },
+      {
+        'title': 'Cloud Solutions Architect',
+        'description':
+            'Designs and manages cloud computing solutions for businesses.',
+        'growth': 'High Growth',
+        'averageSalary': '\$110,000 - \$180,000',
+        'keywords': ['cloud', 'aws', 'azure', 'gcp', 'architecture', 'devops']
+      },
+      {
+        'title': 'Artificial Intelligence Engineer',
+        'description':
+            'Develops AI models and systems to solve real-world problems.',
+        'growth': 'High Growth',
+        'averageSalary': '\$100,000 - \$175,000',
+        'keywords': ['ai', 'artificial intelligence', 'nlp', 'llm', 'deep learning', 'python']
+      },
+      {
+        'title': 'Digital Marketing Specialist',
+        'description':
+            'Uses digital platforms to promote products and services effectively.',
+        'growth': 'High Growth',
+        'averageSalary': '\$50,000 - \$90,000',
+        'keywords': ['marketing', 'seo', 'sem', 'content', 'social media', 'analytics']
+      },
+      {
+        'title': 'UI/UX Designer',
+        'description':
+            'Designs user-friendly and visually appealing interfaces for digital products.',
+        'growth': 'Moderate Growth',
+        'averageSalary': '\$65,000 - \$120,000',
+        'keywords': ['ui', 'ux', 'figma', 'design', 'wireframe', 'prototype']
+      },
+      {
+        'title': 'Mobile App Developer',
+        'description':
+            'Specializes in creating applications for mobile platforms like iOS and Android.',
+        'growth': 'High Growth',
+        'averageSalary': '\$80,000 - \$140,000',
+        'keywords': ['mobile', 'android', 'ios', 'flutter', 'react native', 'kotlin', 'swift']
+      },
+      {
+        'title': 'DevOps Engineer',
+        'description':
+            'Focuses on automating and streamlining software development and IT operations.',
+        'growth': 'High Growth',
+        'averageSalary': '\$95,000 - \$160,000',
+        'keywords': ['devops', 'docker', 'kubernetes', 'ci/cd', 'jenkins', 'terraform']
+      },
+      {
+        'title': 'Game Developer',
+        'description':
+            'Designs and develops video games for various platforms.',
+        'growth': 'Moderate Growth',
+        'averageSalary': '\$65,000 - \$125,000',
+        'keywords': ['game', 'unity', 'unreal', 'c#', 'graphics', 'gameplay']
+      },
+      {
+        'title': 'Product Manager',
+        'description':
+            'Oversees the development and delivery of products, ensuring they meet user needs.',
+        'growth': 'High Growth',
+        'averageSalary': '\$95,000 - \$170,000',
+        'keywords': ['product', 'roadmap', 'stakeholder', 'agile', 'scrum', 'strategy']
+      },
+      {
+        'title': 'Machine Learning Engineer',
+        'description':
+            'Builds and deploys machine learning models for predictive analytics and automation.',
+        'growth': 'High Growth',
+        'averageSalary': '\$105,000 - \$180,000',
+        'keywords': ['machine learning', 'ml', 'tensorflow', 'pytorch', 'model', 'python']
+      },
+      {
+        'title': 'Blockchain Developer',
+        'description':
+            'Specializes in creating decentralized applications and blockchain-based solutions.',
+        'growth': 'Moderate Growth',
+        'averageSalary': '\$90,000 - \$170,000',
+        'keywords': ['blockchain', 'solidity', 'ethereum', 'web3', 'smart contract']
+      },
+      {
+        'title': 'Business Analyst',
+        'description':
+            'Bridges the gap between business needs and technical solutions.',
+        'growth': 'Moderate Growth',
+        'averageSalary': '\$65,000 - \$115,000',
+        'keywords': ['business', 'analysis', 'requirements', 'process', 'stakeholder', 'sql']
+      },
+      {
+        'title': 'Software Quality Assurance Engineer',
+        'description':
+            'Ensures software quality through testing and validation processes.',
+        'growth': 'Moderate Growth',
+        'averageSalary': '\$70,000 - \$120,000',
+        'keywords': ['qa', 'testing', 'automation', 'selenium', 'cypress', 'quality']
+      },
+    ];
   }
 
   Future<void> _saveFinalCareerSelection() async {
@@ -490,7 +496,7 @@ class _CareerPathScreenState extends State<CareerPathScreen> {
                       padding: const EdgeInsets.all(16),
                       margin: const EdgeInsets.all(16),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF111A2E),
+                        color: Colors.blue, // Added missing color value
                         borderRadius: BorderRadius.circular(12),
                       ),
                       child: Column(
@@ -564,6 +570,32 @@ class _CareerPathScreenState extends State<CareerPathScreen> {
                                             color: Colors.grey,
                                           ),
                                         ),
+                                        if (career["reasons"] is List &&
+                                            (career["reasons"] as List).isNotEmpty) ...[
+                                          const SizedBox(height: 10),
+                                          const Text(
+                                            "Why this matches you",
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w700,
+                                              color: Colors.white70,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 6),
+                                          ...(career["reasons"] as List)
+                                              .take(2)
+                                              .map<Widget>((reason) => Padding(
+                                                    padding: const EdgeInsets.only(bottom: 4),
+                                                    child: Text(
+                                                      "• ${reason.toString()}",
+                                                      style: const TextStyle(
+                                                        fontSize: 12,
+                                                        color: Colors.white60,
+                                                      ),
+                                                    ),
+                                                  ))
+                                              .toList(),
+                                        ],
                                         const SizedBox(height: 8),
                                         Row(
                                           children: [
@@ -681,9 +713,9 @@ class _CareerPathScreenState extends State<CareerPathScreen> {
                                           context,
                                           MaterialPageRoute(
                                             builder: (_) => RoadmapScreen(
-                                              selectedCareer: selectedCareer["title"],
+                                              careerPath: selectedCareer["title"],
                                               resumeLink: userProfile?["resumeLink"] ?? widget.resumeLink,
-                                              userProfile: userProfile,
+                                              userProfile: userProfile ?? {},
                                               careerDetails: selectedCareer,
                                             ),
                                           ),

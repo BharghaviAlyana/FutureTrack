@@ -52,7 +52,7 @@ class FutureTrackApp extends StatelessWidget {
       routes: {
         '/login': (context) => const LoginScreen(),
         '/signup': (context) => const SignupScreen(),
-        '/home': (context) => const DashboardScreen(),
+        '/home': (context) =>  DashboardScreen(),
         '/profile': (context) => const ProfileScreen(),
         '/careerPaths': (context) => CareerPathScreen(
             resumeLink: FirebaseAuth.instance.currentUser?.email ?? '',
